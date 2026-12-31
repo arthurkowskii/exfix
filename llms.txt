@@ -1,0 +1,7 @@
+# ExFix
+
+> Experimental macOS exFAT boot region repair on raw partition image copies.
+
+- [Capabilities and limits](https://github.com/arthurkowskii/exfix/blob/main/README.md)
+- [Tests and contributions](https://github.com/arthurkowskii/exfix/blob/main/CONTRIBUTING.md)
+- [Repair implementation](https://github.com/arthurkowskii/exfix/blob/main/src/repair.rs)

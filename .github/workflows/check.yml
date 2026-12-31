@@ -1,0 +1,24 @@
+name: Check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: make build
+      - name: Restore a synthetic macOS exFAT image
+        run: |
+          cd "$RUNNER_TEMP"
+          hdiutil create -size 64m -layout NONE -fs ExFAT -volname EXFIXTEST clean.dmg
+          cp clean.dmg broken.img
+          dd if=/dev/zero of=broken.img bs=1 count=1 seek=3 conv=notrunc
+          "$GITHUB_WORKSPACE/target/release/exfix" repair broken.img restored.img
+          cmp clean.dmg restored.img
