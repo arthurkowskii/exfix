@@ -1,8 +1,15 @@
 [package]
 name = "exfix"
-version = "0.2.0"
+version = "0.3.0"
 license = "Apache-2.0"
 edition = "2021"
 
 [lib]
 crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tiny_http = "0.12"
+percent-encoding = "2"

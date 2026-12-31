@@ -1,5 +1,17 @@
+mod allocation;
+pub fn check_partition(file: &std::fs::File, size: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut header = vec![0; 24 * 4096];
+    file.read_exact_at(&mut header, 0)?;
+    if !(9..=12).contains(&header[108]) {
+        return Err(std::io::Error::other("Secteur invalide"));
+    }
+    allocation::check_size(file, &header, 1 << header[108], size)
+}
 mod repair;
-pub use repair::repair;
+#[cfg(target_os = "macos")]
+pub mod rescue;
+pub use repair::{repair, repair_dirty_in_place};
 
 use std::{
     ffi::{c_char, CStr, CString},
@@ -130,7 +142,26 @@ pub fn inspect(path: &Path) -> Result<String, String> {
     }
     let file =
         File::open(path).map_err(|e| format!("Ouverture en lecture seule impossible : {e}"))?;
-    scan(file)
+    let mut report = scan(&file)?;
+    if kind.is_file() {
+        let mut header = [0; 24 * 4096];
+        use std::os::unix::fs::FileExt;
+        let size = file
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .len()
+            .min(header.len() as u64) as usize;
+        file.read_exact_at(&mut header[..size], 0)
+            .map_err(|e| e.to_string())?;
+        if (9..=12).contains(&header[108]) && size >= 24usize << header[108] {
+            report.truncate(report.rfind('\n').unwrap_or(report.len()));
+            match allocation::check(&file,&header,1<<header[108]){
+                Ok(())=>report.push_str("\nChaînes FAT, répertoires et bitmap : contrôles réussis. Contenus non vérifiés."),
+                Err(e)=>report.push_str(&format!("\nContrôle des allocations interrompu : {e}"))
+            }
+        }
+    }
+    Ok(report)
 }
 
 #[no_mangle]
@@ -144,10 +175,19 @@ unsafe extern "C" fn exfix_inspect(path: *const c_char) -> *mut c_char {
 }
 
 #[no_mangle]
-unsafe extern "C" fn exfix_repair(input: *const c_char, output: *const c_char) -> *mut c_char {
+unsafe extern "C" fn exfix_repair(
+    input: *const c_char,
+    output: *const c_char,
+    corrected: *mut i32,
+) -> *mut c_char {
+    *corrected = 0;
     let message = std::panic::catch_unwind(|| {
         let path = |p| Path::new(std::ffi::OsStr::from_bytes(CStr::from_ptr(p).to_bytes()));
-        repair(path(input), path(output))
+        repair::repair_copy(path(input), path(output))
+            .map(|(message, dirty)| {
+                *corrected = i32::from(dirty);
+                message
+            })
             .unwrap_or_else(|e| format!("Réparation interrompue : {e}"))
     })
     .unwrap_or_else(|_| "Réparation interrompue".into());

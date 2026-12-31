@@ -5,6 +5,7 @@ struct Volume: Identifiable, Sendable {
     let name: String
     let format: String
     let mounted: Bool
+    let uuid: UUID?
 
     static func query(_ arguments: [String]) throws -> [String: Any] {
         let process = Process()
@@ -32,9 +33,60 @@ struct Volume: Identifiable, Sendable {
                 let info = try? query(["info", "-plist", id])
                 return Volume(id: id, name: part["VolumeName"] as? String ?? id,
                               format: info?["FilesystemType"] as? String ?? "Format inconnu",
-                              mounted: part["MountPoint"] != nil)
+                              mounted: part["MountPoint"] != nil,
+                              uuid: UUID(uuidString: info?["VolumeUUID"] as? String ?? ""))
             }
         }
+    }
+
+    func checkAndMount() throws -> String {
+        guard let uuid, id.wholeMatch(of: /disk[0-9]+s[0-9]+/) != nil,
+              format.lowercased() == "exfat", !mounted else { throw CocoaError(.fileReadUnsupportedScheme) }
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(filePath: "/usr/bin/osascript")
+        let verify = """
+        info=$(/usr/sbin/diskutil info -plist \(id)) &&
+        test "$(echo "$info" | /usr/bin/plutil -extract VolumeUUID raw -o - -)" = "\(uuid.uuidString)" &&
+        test "$(echo "$info" | /usr/bin/plutil -extract Internal raw -o - -)" = false &&
+        ! echo "$info" | /usr/bin/plutil -extract MountPoint raw -o - - >/dev/null 2>&1
+        """
+        let command = "\(verify) && /sbin/fsck_exfat -n /dev/r\(id) && \(verify) && /usr/sbin/diskutil mount readOnly \(id)"
+        process.arguments = ["-e", "on run argv", "-e",
+            "do shell script (item 1 of argv) with administrator privileges with prompt \"Vérifier \(id) et tenter un montage en lecture seule\"",
+            "-e", "end run", command]
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let text = String(decoding: data.suffix(2048), as: UTF8.self)
+        return process.terminationStatus == 0 ? text : "Vérification ou montage refusé. Aucune réparation demandée.\n\(text)"
+    }
+
+    func repairWindowsStyle() throws -> String {
+        guard let uuid, id.wholeMatch(of: /disk[0-9]+s[0-9]+/) != nil,
+              format.lowercased() == "exfat", !mounted,
+              let executable = Bundle.main.executablePath else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        let command = "\(executable) repair-disk \(uuid.uuidString)"
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(filePath: "/usr/bin/osascript")
+        process.arguments = ["-e", "on run argv", "-e",
+            "do shell script (quoted form of item 1 of argv) with administrator privileges with prompt \"ExFix : réparer et monter en lecture-écriture \(id)\"",
+            "-e", "end run", command]
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let text = String(decoding: data.suffix(4096), as: UTF8.self)
+        guard process.terminationStatus == 0 else {
+            throw NSError(domain: "ExFix", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
+        }
+        return text
     }
 }
 
@@ -49,11 +101,14 @@ struct Dashboard: View {
     @State private var volumes: [Volume] = []
     @State private var busy = false
     @State private var image: URL?
+    @State private var selected: Volume?
+    @State private var mountCopy = false
     @State private var title = "Diagnostic exFAT"
     @State private var report = "Choisis une partition ou une image brute pour vérifier les régions de démarrage."
     @State private var error = ""
 
     func refresh() async {
+        selected = nil
         busy = true
         defer { busy = false }
         error = ""
@@ -63,7 +118,8 @@ struct Dashboard: View {
         } catch { self.error = error.localizedDescription }
     }
 
-    func inspect(_ url: URL, name: String) {
+    func inspect(_ url: URL, name: String, volume: Volume? = nil) {
+        selected = volume
         image = url.path.hasPrefix("/dev/") ? nil : url
         busy = true
         title = name
@@ -83,15 +139,27 @@ struct Dashboard: View {
     func repairCopy(_ input: URL) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "ExFix-repaired.img"
-        panel.message = "Restaurer une région de démarrage sur une nouvelle copie. Choisis un volume APFS avec assez de place pour l’image entière."
+        panel.message = "Corriger le démarrage ou l’indicateur d’éjection après contrôle. Prévoir la taille entière de l’image sur APFS."
         guard panel.runModal() == .OK, let output = panel.url else { return }
         busy = true
         report = "Copie et vérification…"
+        let attach = mountCopy
         Task {
             report = await Task.detached {
-                let result = exfix_repair(input.path, output.path)!
+                var corrected: Int32 = 0
+                let result = exfix_repair(input.path, output.path, &corrected)!
                 defer { exfix_free(result) }
-                return String(cString: result)
+                let message = String(cString: result)
+                guard attach, corrected == 1 else { return message }
+                let process = Process()
+                process.executableURL = URL(filePath: "/usr/bin/hdiutil")
+                process.arguments = ["attach", "-readonly", output.path]
+                do {
+                    try process.run()
+                    process.waitUntilExit()
+                    if process.terminationStatus == 0 { return message + "\nCopie montée en lecture seule." }
+                } catch { return message + "\n" + error.localizedDescription }
+                return message + "\nÉchec du montage de la copie."
             }.value
             busy = false
         }
@@ -111,7 +179,7 @@ struct Dashboard: View {
                 if volumes.isEmpty && !busy { Text("Aucun volume détecté") }
                 List(volumes) { volume in
                     Button {
-                        inspect(URL(filePath: "/dev/\(volume.id)"), name: volume.name)
+                        inspect(URL(filePath: "/dev/\(volume.id)"), name: volume.name, volume: volume)
                     } label: {
                         Label {
                             VStack(alignment: .leading) {
@@ -133,9 +201,34 @@ struct Dashboard: View {
                 Label("Source en lecture seule", systemImage: "lock").foregroundStyle(.secondary)
                 Text(title).font(.title.bold())
                 if busy { ProgressView().controlSize(.small) }
-                Text(report).textSelection(.enabled).lineSpacing(6)
+                ScrollView { Text(report).textSelection(.enabled).lineSpacing(6).frame(maxWidth: .infinity, alignment: .leading) }
+                if let selected, !selected.mounted, selected.uuid != nil, selected.format.lowercased() == "exfat" {
+                    Button("Réparer le disque et monter en lecture-écriture…") {
+                        busy = true
+                        report = "Contrôle des allocations et réparation du dirty bit…"
+                        Task {
+                            do {
+                                report = try await Task.detached { try selected.repairWindowsStyle() }.value
+                            } catch {
+                                report = error.localizedDescription
+                            }
+                            busy = false
+                            await refresh()
+                        }
+                    }
+                    Button("Vérifier et monter en lecture seule…") {
+                        busy = true
+                        report = "Vérification macOS sans réparation…"
+                        Task {
+                            do { report = try await Task.detached { try selected.checkAndMount() }.value }
+                            catch { report = error.localizedDescription }
+                            await refresh()
+                        }
+                    }
+                }
                 if let image {
-                    Button("Réparer le démarrage sur une copie…") { repairCopy(image) }
+                    Toggle("Monter la copie après correction du dirty bit", isOn: $mountCopy)
+                    Button("Réparer sur une copie…") { repairCopy(image) }
                 }
                 Spacer()
                 Text("L’accès direct aux partitions dépend des permissions macOS.")

@@ -2,7 +2,7 @@ use crate::validate;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
@@ -38,6 +38,10 @@ fn plan(bytes: &[u8], length: u64) -> Result<(usize, usize), &'static str> {
 }
 
 pub fn repair(input: &Path, output: &Path) -> io::Result<String> {
+    repair_copy(input, output).map(|(message, _)| message)
+}
+
+pub(crate) fn repair_copy(input: &Path, output: &Path) -> io::Result<(String, bool)> {
     if !input.is_file() {
         return Err(io::Error::other("Image de partition requise."));
     }
@@ -50,30 +54,65 @@ pub fn repair(input: &Path, output: &Path) -> io::Result<String> {
     Read::by_ref(&mut source)
         .take(24 * 4096)
         .read_to_end(&mut header)?;
-    let (sector, bad) = plan(&header, before.len()).map_err(io::Error::other)?;
+    let dirty = header.len() >= 512
+        && (9..=12).contains(&header[108])
+        && header[106] == 2
+        && header.len() >= 24usize << header[108]
+        && header[..24usize << header[108]]
+            .chunks_exact(12usize << header[108])
+            .all(|r| validate(r, 1 << header[108]).is_ok());
+    let mut changes = Vec::new();
+    let mut percent_in_use = 0u8;
+    let (sector, bad) = if dirty {
+        let s = 1 << header[108];
+        let analysis = crate::allocation::analyze(&source, &header, s, before.len(), true)?;
+        changes = analysis.changes;
+        percent_in_use = analysis.percent_in_use;
+        (s, 0)
+    } else {
+        plan(&header, before.len()).map_err(io::Error::other)?
+    };
     let n = 12 * sector;
     let other = n - bad;
     let mut fixed = header[..2 * n].to_vec();
-    fixed.copy_within(other..other + n, bad);
-    for i in [106, 107, 112] {
-        fixed[bad + i] = header[bad + i]
+    if !dirty {
+        fixed.copy_within(other..other + n, bad);
+        for i in [106, 107, 112] {
+            fixed[bad + i] = header[bad + i]
+        }
     }
-    let mut name = output.as_os_str().to_owned();
-    name.push(".partial");
-    let temp = Path::new(&name);
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = File::open(parent)?;
     if output.try_exists()? {
         return Err(io::Error::other("Destination existante."));
     }
+    let stage = tempfile::Builder::new()
+        .prefix(".exfix-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    let temp = stage.path().join("copy.partial");
     let mut dest = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(temp)?;
+        .open(&temp)?;
     let result = (|| -> io::Result<String> {
         dest.write_all(&fixed)?;
         dest.write_all(&header[2 * n..])?;
         io::copy(&mut source, &mut dest)?;
+        for &(offset, expected) in &changes {
+            use std::os::unix::fs::FileExt;
+            let mut word = [0; 4];
+            dest.read_exact_at(&mut word, offset)?;
+            if u32::from_le_bytes(word) != expected {
+                return Err(io::Error::other("Entrée FAT modifiée pendant la copie"));
+            }
+            dest.write_all_at(&u32::MAX.to_le_bytes(), offset)?;
+        }
         dest.sync_all()?;
         dest.rewind()?;
         let mut check = vec![0; 2 * n];
@@ -86,7 +125,50 @@ pub fn repair(input: &Path, output: &Path) -> io::Result<String> {
         {
             return Err(io::Error::other("Échec du contrôle de la copie."));
         }
-        fs::hard_link(temp, output)?;
+        if dirty {
+            crate::allocation::check(&dest, &check, sector)?;
+            use std::os::unix::fs::FileExt;
+            fixed[106] &= !2;
+            fixed[112] = percent_in_use;
+            dest.write_all_at(&fixed[..sector], 0)?;
+            dest.sync_all()?;
+            dest.read_exact_at(&mut check[..sector], 0)?;
+            if check != fixed {
+                return Err(io::Error::other(
+                    "Échec de la relecture du secteur de démarrage",
+                ));
+            }
+        }
+        let current = source.metadata()?;
+        if current.len() != before.len()
+            || current.modified()? != before.modified()?
+            || current.ctime() != before.ctime()
+            || current.ctime_nsec() != before.ctime_nsec()
+        {
+            return Err(io::Error::other("Source modifiée pendant la vérification"));
+        }
+        fs::hard_link(&temp, output)?;
+        let published = fs::symlink_metadata(output)?;
+        let verified = dest.metadata()?;
+        if (published.dev(), published.ino()) != (verified.dev(), verified.ino()) {
+            return Err(io::Error::other(
+                "Identité de la copie publiée non vérifiée",
+            ));
+        }
+        directory.sync_all()?;
+        if dirty {
+            if changes.is_empty() {
+                return Ok(format!(
+                    "Volume marqué propre et occupation recalculée ({percent_in_use} %) sur la copie vérifiée {}. Source conservée.",
+                    output.display()
+                ));
+            }
+            return Ok(format!(
+                "Fins de chaîne FAT des métadonnées restaurées : {}. Volume marqué propre ({percent_in_use} %) sur la copie vérifiée {}. Source conservée.",
+                changes.len(),
+                output.display()
+            ));
+        }
         let region = if bad == 0 { "principale" } else { "de secours" };
         Ok(format!(
             "Région {region} restaurée et vérifiée dans {}. FAT et fichiers non vérifiés.",
@@ -94,14 +176,177 @@ pub fn repair(input: &Path, output: &Path) -> io::Result<String> {
         ))
     })();
     drop(dest);
-    let _ = fs::remove_file(temp);
-    result
+    drop(stage);
+    if result.is_ok() {
+        directory.sync_all()?;
+    }
+    result.map(|message| (message, dirty))
+}
+
+pub fn repair_dirty_in_place(path: &Path, size: u64) -> io::Result<String> {
+    use std::os::unix::fs::FileExt;
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let meta = file.metadata()?;
+    if meta.is_file() && meta.len() != size {
+        return Err(io::Error::other(
+            "Taille d'image différente de la taille annoncée.",
+        ));
+    }
+    let mut header = vec![0u8; (24 * 4096).min(size as usize)];
+    file.read_exact_at(&mut header, 0)?;
+    if header.len() < 512 || !(9..=12).contains(&header[108]) || header[106] != 2 {
+        return Err(io::Error::other(
+            "Réparation en place réservée au dirty bit exFAT (VolumeFlags = 0x2).",
+        ));
+    }
+    let s = 1usize << header[108];
+    if header.len() < 24 * s {
+        return Err(io::Error::other("Régions de démarrage incomplètes."));
+    }
+    let primary = &header[..12 * s];
+    let backup = &header[12 * s..24 * s];
+    validate(primary, s).map_err(io::Error::other)?;
+    validate(backup, s).map_err(io::Error::other)?;
+    let analysis = crate::allocation::analyze(&file, &header, s, size, false)?;
+    if !analysis.changes.is_empty() {
+        return Err(io::Error::other(
+            "Des réparations structurelles sont requises : utiliser une copie.",
+        ));
+    }
+    let mut sector = header[..s].to_vec();
+    sector[106] &= !2;
+    sector[112] = analysis.percent_in_use;
+    file.write_all_at(&sector, 0)?;
+    file.sync_all()?;
+    let mut check = vec![0u8; s];
+    file.read_exact_at(&mut check, 0)?;
+    if check != sector {
+        return Err(io::Error::other(
+            "Échec de la relecture du secteur de démarrage.",
+        ));
+    }
+    header[..s].copy_from_slice(&sector);
+    crate::allocation::analyze(&file, &header, s, size, false)?;
+    Ok(format!(
+        "Volume marqué propre et occupation recalculée ({} %).",
+        analysis.percent_in_use
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::image;
+    #[test]
+    fn dirty_repair_requires_consistent_allocations() {
+        let dir = std::env::temp_dir().join(format!("exfix-dirty-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("input");
+        let out = dir.join("output");
+        let mut b = image(512);
+        b[105] = 1;
+        let sum = crate::checksum(&b[..11 * 512]).to_le_bytes();
+        for chunk in b[11 * 512..12 * 512].as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&sum)
+        }
+        b.copy_within(..12 * 512, 12 * 512);
+        b[106] = 2;
+        let fat = 24 * 512;
+        b[fat..fat + 20].fill(255);
+        b[fat] = 248;
+        let root = 25 * 512;
+        b[root] = 0x81;
+        b[root + 20] = 3;
+        b[root + 24] = 5;
+        b[root + 32] = 0x82;
+        b[root + 52] = 4;
+        b[root + 56] = 2;
+        b[26 * 512] = 31;
+        let file = &mut b[root + 64..root + 160];
+        file[0] = 0x85;
+        file[1] = 2;
+        file[32] = 0xc0;
+        file[33] = 3;
+        file[35] = 1;
+        file[52] = 5;
+        file[57] = 4;
+        file[64] = 0xc1;
+        file[66] = 65;
+        let sum = file[..2]
+            .iter()
+            .chain(&file[4..])
+            .fold(0u16, |v, c| v.rotate_right(1).wrapping_add(*c as u16));
+        file[2..4].copy_from_slice(&sum.to_le_bytes());
+        let mut fragmented = b.clone();
+        fragmented[root + 97] = 1;
+        let set = &mut fragmented[root + 64..root + 160];
+        let sum = set[..2]
+            .iter()
+            .chain(&set[4..])
+            .fold(0u16, |v, c| v.rotate_right(1).wrapping_add(*c as u16));
+        set[2..4].copy_from_slice(&sum.to_le_bytes());
+        fragmented[fat + 20..fat + 24].copy_from_slice(&6u32.to_le_bytes());
+        fragmented[fat + 24..fat + 28].copy_from_slice(&7u32.to_le_bytes());
+        fragmented[fat + 28..fat + 32].fill(255);
+        fragmented[26 * 512] = 63;
+        for (at, value) in [(26 * 512, 31), (fat + 24, 3), (fat + 28, 5)] {
+            let mut unsafe_image = fragmented.clone();
+            unsafe_image[at] = value;
+            fs::write(&src, &unsafe_image).unwrap();
+            assert!(repair(&src, &out).is_err());
+            assert!(!out.exists());
+        }
+        fs::write(&src, &fragmented).unwrap();
+        repair(&src, &out).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), fragmented);
+        let mut expected = fragmented.clone();
+        expected[106] = 0;
+        expected[112] = 15;
+        assert_eq!(fs::read(&out).unwrap(), expected);
+        assert!(repair(&out, &dir.join("again")).is_err());
+        fs::remove_file(&out).unwrap();
+        for (next, bitmap, expected) in [
+            (5u32, 31, "référencé"),
+            (7, 31, "libre"),
+            (7, 63, "alloué sans propriétaire"),
+            (0, 31, "hors limites"),
+        ] {
+            let mut bad = b.clone();
+            bad[fat + 12..fat + 16].copy_from_slice(&next.to_le_bytes());
+            bad[26 * 512] = bitmap;
+            fs::write(&src, &bad).unwrap();
+            let error = repair(&src, &out).unwrap_err().to_string();
+            assert!(error.contains(&format!("→ {next} ({expected})")), "{error}");
+            assert!(!out.exists());
+            assert_eq!(fs::read(&src).unwrap(), bad);
+        }
+        for (offset, value) in [
+            (fat + 8, 2),
+            (26 * 512, 63),
+            (26 * 512, 15),
+            (root + 52, 3),
+            (root + 130, 66),
+            (106, 6),
+        ] {
+            let mut bad = b.clone();
+            if offset == fat + 8 {
+                bad[offset..offset + 4].fill(0)
+            }
+            bad[offset] = value;
+            fs::write(&src, &bad).unwrap();
+            assert!(repair(&src, &out).is_err(), "offset {offset}");
+            assert!(!out.exists());
+            assert_eq!(fs::read(&src).unwrap(), bad);
+        }
+        fs::write(&src, &b).unwrap();
+        repair(&src, &out).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), b);
+        b[106] = 0;
+        b[112] = 12;
+        assert_eq!(fs::read(&out).unwrap(), b);
+        assert!(repair(&out, &dir.join("again")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn refuses_ambiguous_or_incomplete_images() {
         let mut b = image(512);

@@ -22,3 +22,7 @@ jobs:
           dd if=/dev/zero of=broken.img bs=1 count=1 seek=3 conv=notrunc
           "$GITHUB_WORKSPACE/target/release/exfix" repair broken.img restored.img
           cmp clean.dmg restored.img
+          cp clean.dmg dirty.img
+          printf '\002' | dd of=dirty.img bs=1 count=1 seek=106 conv=notrunc
+          "$GITHUB_WORKSPACE/target/release/exfix" repair dirty.img checked.img
+          cmp clean.dmg checked.img
