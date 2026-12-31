@@ -55,7 +55,15 @@ n'écrit pas de journal persistant (contrairement à `autochk` sur NTFS) et le b
 Le dialogue « Error Checking » d'Explorer passe par FMIFS → `uExfat.dll` (`Chkdsk`/`ChkdskEx`)
 → moteur `FUN_180011c80` (voir `../README.md`), comme le `chkdsk` en ligne de commande.
 Le résultat « No errors were found » correspond, dans le code décompilé, à la fin sans erreur
-(message `0x465`, code de sortie 0, aucune modification du volume).
+(message `0x465`, code de sortie 0, aucune modification des phases FAT/bitmap/répertoires).
+
+**Ce qui a quand même été écrit** : la finalisation du moteur (bloc `0x180013215`, voir
+`../windows-scan-dirty-flag.md`) efface le bit `VolumeDirty` de `VolumeFlags` (`0x6A`),
+recalcule `PercentInUse` (`0x70`) et réécrit le secteur de boot principal (LBA 0) — sans
+compter cela comme une « correction ». C'est ce nettoyage qui rend le volume montable sur macOS
+(un volume dirty est refusé par `fsck_exfat`/`diskarbitrationd`). La boucle observée (Mac ne
+reconnaît pas → Windows « No errors found » → Mac remarche) est donc : macOS laisse
+`VolumeDirty` à 1, Windows le remet à 0.
 
 ## Limites / non disponible
 

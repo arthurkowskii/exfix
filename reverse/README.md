@@ -29,6 +29,7 @@ et toutes celles de `ifsutil.dll`.
 - `strings/uExfat.strings.txt` : strings ASCII + UTF-16LE
 - `tools/` : scripts utilisés (décompilation, extraction des messages `ulib.dll`, parsing PE/vtables, split)
 - `logs/` : trace de la session de réparation du 2026-12-31 (capture + relevé)
+- `windows-scan-dirty-flag.md` : ce que Windows modifie réellement quand le scan dit « No errors were found » (nettoyage de `VolumeDirty`, `PercentInUse`, écriture du LBA 0) — analyse du bloc de finalisation `0x180013215`
 
 Pour rejouer la décompilation :
 
