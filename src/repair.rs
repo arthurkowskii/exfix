@@ -184,8 +184,19 @@ pub(crate) fn repair_copy(input: &Path, output: &Path) -> io::Result<(String, bo
 }
 
 pub fn repair_dirty_in_place(path: &Path, size: u64) -> io::Result<String> {
+    repair_dirty_with_progress(path, size, |_| {}, |_| Ok(()))
+}
+
+pub fn repair_dirty_with_progress(
+    path: &Path,
+    size: u64,
+    mut progress: impl FnMut(u8),
+    before_write: impl FnOnce(&[u8]) -> io::Result<()>,
+) -> io::Result<String> {
+    use crate::allocation::analyze_with_progress;
     use std::os::unix::fs::FileExt;
-    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    progress(1);
+    let file = File::open(path)?;
     let meta = file.metadata()?;
     if meta.is_file() && meta.len() != size {
         return Err(io::Error::other(
@@ -193,7 +204,8 @@ pub fn repair_dirty_in_place(path: &Path, size: u64) -> io::Result<String> {
         ));
     }
     let mut header = vec![0u8; (24 * 4096).min(size as usize)];
-    file.read_exact_at(&mut header, 0)?;
+    file.read_exact_at(&mut header, 0)
+        .map_err(|e| io::Error::new(e.kind(), format!("lecture boot à 0: {e}")))?;
     if header.len() < 512 || !(9..=12).contains(&header[108]) || header[106] != 2 {
         return Err(io::Error::other(
             "Réparation en place réservée au dirty bit exFAT (VolumeFlags = 0x2).",
@@ -207,26 +219,52 @@ pub fn repair_dirty_in_place(path: &Path, size: u64) -> io::Result<String> {
     let backup = &header[12 * s..24 * s];
     validate(primary, s).map_err(io::Error::other)?;
     validate(backup, s).map_err(io::Error::other)?;
-    let analysis = crate::allocation::analyze(&file, &header, s, size, false)?;
+    progress(2);
+    let analysis = analyze_with_progress(&file, &header, s, size, false, &mut |p| {
+        progress(2 + (u16::from(p) * 46 / 100) as u8)
+    })?;
     if !analysis.changes.is_empty() {
         return Err(io::Error::other(
             "Des réparations structurelles sont requises : utiliser une copie.",
         ));
     }
+    progress(48);
+    before_write(&header[..24 * s])?;
+    let writer = OpenOptions::new().read(true).write(true).open(path)?;
+    let current = writer.metadata()?;
+    let mut check = vec![0u8; 24 * s];
+    writer.read_exact_at(&mut check, 0)?;
+    if (meta.dev(), meta.ino(), meta.rdev()) != (current.dev(), current.ino(), current.rdev())
+        || (current.is_file() && current.len() != size)
+        || check != header[..24 * s]
+    {
+        return Err(io::Error::other("Source modifiée pendant l’analyse."));
+    }
     let mut sector = header[..s].to_vec();
     sector[106] &= !2;
     sector[112] = analysis.percent_in_use;
-    file.write_all_at(&sector, 0)?;
-    file.sync_all()?;
-    let mut check = vec![0u8; s];
-    file.read_exact_at(&mut check, 0)?;
-    if check != sector {
+    progress(49);
+    writer
+        .write_all_at(&sector, 0)
+        .map_err(|e| io::Error::new(e.kind(), format!("écriture boot à 0: {e}")))?;
+    if meta.is_file() {
+        writer.sync_all()?;
+    }
+    writer
+        .read_exact_at(&mut check, 0)
+        .map_err(|e| io::Error::new(e.kind(), format!("relecture boot à 0: {e}")))?;
+    header[..s].copy_from_slice(&sector);
+    if check != header[..24 * s] {
         return Err(io::Error::other(
             "Échec de la relecture du secteur de démarrage.",
         ));
     }
-    header[..s].copy_from_slice(&sector);
-    crate::allocation::analyze(&file, &header, s, size, false)?;
+    progress(50);
+    analyze_with_progress(&writer, &header, s, size, false, &mut |p| {
+        progress(50 + (u16::from(p) * 48 / 100) as u8)
+    })
+    .map_err(|e| io::Error::other(format!("Secteur écrit, contrôle final interrompu : {e}")))?;
+    progress(98);
     Ok(format!(
         "Volume marqué propre et occupation recalculée ({} %).",
         analysis.percent_in_use

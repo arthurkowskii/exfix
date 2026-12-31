@@ -1,4 +1,6 @@
 import SwiftUI
+import DiskArbitration
+import ServiceManagement
 
 struct Volume: Identifiable, Sendable {
     let id: String
@@ -6,6 +8,23 @@ struct Volume: Identifiable, Sendable {
     let format: String
     let mounted: Bool
     let uuid: UUID?
+    let writable: Bool
+    let checking: Bool
+
+    var canRepair: Bool {
+        uuid != nil && !mounted && writable && !checking && format.lowercased() == "exfat"
+            && id.wholeMatch(of: /disk[0-9]+s[0-9]+/) != nil
+    }
+
+    static func checking(_ id: String) -> Bool {
+        guard let session = DASessionCreate(nil),
+              let disk = DADiskCreateFromBSDName(nil, session, id),
+              let description = DADiskCopyDescription(disk) as? [String: Any] else { return true }
+        if #available(macOS 26, *) {
+            return description[kDADiskDescriptionRepairRunningKey as String] as? Bool == true
+        }
+        return false
+    }
 
     static func query(_ arguments: [String]) throws -> [String: Any] {
         let process = Process()
@@ -30,11 +49,15 @@ struct Volume: Identifiable, Sendable {
             return (parts.isEmpty ? [disk] : parts).compactMap { part in
                 guard let id = part["DeviceIdentifier"] as? String,
                       part["Content"] as? String != "Microsoft Reserved" else { return nil }
-                let info = try? query(["info", "-plist", id])
-                return Volume(id: id, name: part["VolumeName"] as? String ?? id,
-                              format: info?["FilesystemType"] as? String ?? "Format inconnu",
-                              mounted: part["MountPoint"] != nil,
-                              uuid: UUID(uuidString: info?["VolumeUUID"] as? String ?? ""))
+                guard let info = try? query(["info", "-plist", id]),
+                      info["DeviceIdentifier"] as? String == id,
+                      info["Internal"] as? Bool == false else { return nil }
+                return Volume(id: id, name: info["VolumeName"] as? String ?? id,
+                              format: info["FilesystemType"] as? String ?? "Format inconnu",
+                              mounted: !(info["MountPoint"] as? String ?? "").isEmpty,
+                              uuid: UUID(uuidString: info["VolumeUUID"] as? String ?? ""),
+                              writable: info["WritableMedia"] as? Bool == true,
+                              checking: checking(id))
             }
         }
     }
@@ -64,75 +87,110 @@ struct Volume: Identifiable, Sendable {
         return process.terminationStatus == 0 ? text : "Vérification ou montage refusé. Aucune réparation demandée.\n\(text)"
     }
 
-    func repairWindowsStyle() throws -> String {
-        guard let uuid, id.wholeMatch(of: /disk[0-9]+s[0-9]+/) != nil,
-              format.lowercased() == "exfat", !mounted,
-              let executable = Bundle.main.executablePath else {
-            throw CocoaError(.fileReadUnsupportedScheme)
+    func repairWindowsStyle(job: UUID) throws -> String {
+        guard let uuid, canRepair, !Self.checking(id) else {
+            throw NSError(domain: "ExFix", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "Volume indisponible ou contrôle macOS en cours. Attends sa fin avant de réessayer."])
         }
-        let command = "\(executable) repair-disk \(uuid.uuidString)"
+        let executable = Bundle.main.bundleURL.appending(path: "Contents/Helpers/exfix").path
+        guard FileManager.default.isExecutableFile(atPath: executable) else {
+            throw CocoaError(.fileNoSuchFile)
+        }
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(filePath: "/usr/bin/osascript")
         process.arguments = ["-e", "on run argv", "-e",
-            "do shell script (quoted form of item 1 of argv) with administrator privileges with prompt \"ExFix : réparer et monter en lecture-écriture \(id)\"",
-            "-e", "end run", command]
+            "set cmd to (quoted form of (item 1 of argv)) & \" repair-disk \(uuid.uuidString) \(id) \(job.uuidString) 2>&1\"", "-e",
+            "do shell script cmd with administrator privileges with prompt \"ExFix : analyser et réparer la partition \(id)\"",
+            "-e", "end run", executable]
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        let text = String(decoding: data.suffix(4096), as: UTF8.self)
+        let text = String(decoding: data.suffix(8192), as: UTF8.self)
         guard process.terminationStatus == 0 else {
-            throw NSError(domain: "ExFix", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
+            let hint = text.contains("os error 1)") || text.contains("os error 13)")
+                ? "\nmacOS a refusé l’accès direct. Vérifie les autorisations d’accès au disque." : ""
+            throw NSError(domain: "ExFix", code: 1, userInfo: [NSLocalizedDescriptionKey: text + hint])
         }
-        return text
+        let info = try Self.query(["info", "-plist", uuid.uuidString])
+        guard info["DeviceIdentifier"] as? String == id,
+              info["VolumeUUID"] as? String == uuid.uuidString,
+              info["FilesystemType"] as? String == "exfat",
+              info["WritableVolume"] as? Bool == true,
+              let path = info["MountPoint"] as? String, !path.isEmpty else {
+            throw NSError(domain: "ExFix", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "Montage en lecture-écriture non confirmé.\n\(text)"])
+        }
+        return "Montage en lecture-écriture confirmé : \(path)\n\n\(text)"
     }
 }
 
+#if !EXFIX_TESTS
 @main
+#endif
 struct ExFix: App {
+    @StateObject private var monitor = DiskMonitor.shared
+    @Environment(\.openWindow) private var openWindow
+
     var body: some Scene {
-        Window("ExFix", id: "main") { Dashboard() }
+        Window("ExFix", id: "main") {
+            Dashboard(monitor: monitor).onAppear {
+                monitor.start { openWindow(id: "main") }
+            }
+        }
+        MenuBarExtra("ExFix", systemImage: "externaldrive") {
+            Text(monitor.progress.map { "ExFix · \($0) %" } ?? "ExFix · Surveillance exFAT")
+            Button("Ouvrir ExFix") {
+                openWindow(id: "main")
+                NSApp.activate()
+            }
+            Toggle("Ouvrir à la connexion", isOn: Binding(
+                get: { SMAppService.mainApp.status == .enabled },
+                set: { enabled in
+                    do {
+                        if enabled {
+                            try SMAppService.mainApp.register()
+                            if SMAppService.mainApp.status == .requiresApproval {
+                                SMAppService.openSystemSettingsLoginItems()
+                            }
+                        } else {
+                            try SMAppService.mainApp.unregister()
+                        }
+                    } catch {
+                        NSAlert(error: error).runModal()
+                    }
+                }
+            ))
+            Divider()
+            Button("Quitter ExFix") { NSApp.terminate(nil) }.disabled(monitor.busy)
+        }
     }
 }
 
 struct Dashboard: View {
-    @State private var volumes: [Volume] = []
-    @State private var busy = false
+    @ObservedObject var monitor: DiskMonitor
     @State private var image: URL?
     @State private var selected: Volume?
     @State private var mountCopy = false
-    @State private var title = "Diagnostic exFAT"
-    @State private var report = "Choisis une partition ou une image brute pour vérifier les régions de démarrage."
-    @State private var error = ""
-
-    func refresh() async {
-        selected = nil
-        busy = true
-        defer { busy = false }
-        error = ""
-        volumes = []
-        do {
-            volumes = try await Task.detached { try Volume.external() }.value
-        } catch { self.error = error.localizedDescription }
-    }
 
     func inspect(_ url: URL, name: String, volume: Volume? = nil) {
         selected = volume
         image = url.path.hasPrefix("/dev/") ? nil : url
-        busy = true
-        title = name
-        report = "Lecture en cours…"
+        monitor.busy = true
+        monitor.progress = nil
+        monitor.title = name
+        monitor.report = "Lecture en cours…"
         Task {
-            report = await Task.detached {
+            monitor.report = await Task.detached {
                 url.path.withCString { path in
                     let result = exfix_inspect(path)!
                     defer { exfix_free(result) }
                     return String(cString: result)
                 }
             }.value
-            busy = false
+            monitor.busy = false
         }
     }
 
@@ -141,11 +199,12 @@ struct Dashboard: View {
         panel.nameFieldStringValue = "ExFix-repaired.img"
         panel.message = "Corriger le démarrage ou l’indicateur d’éjection après contrôle. Prévoir la taille entière de l’image sur APFS."
         guard panel.runModal() == .OK, let output = panel.url else { return }
-        busy = true
-        report = "Copie et vérification…"
+        monitor.busy = true
+        monitor.progress = nil
+        monitor.report = "Copie et vérification…"
         let attach = mountCopy
         Task {
-            report = await Task.detached {
+            monitor.report = await Task.detached {
                 var corrected: Int32 = 0
                 let result = exfix_repair(input.path, output.path, &corrected)!
                 defer { exfix_free(result) }
@@ -161,7 +220,7 @@ struct Dashboard: View {
                 } catch { return message + "\n" + error.localizedDescription }
                 return message + "\nÉchec du montage de la copie."
             }.value
-            busy = false
+            monitor.busy = false
         }
     }
 
@@ -171,20 +230,20 @@ struct Dashboard: View {
                 HStack {
                     Text("Volumes externes").font(.headline)
                     Spacer()
-                    Button { Task { await refresh() } } label: {
+                    Button { monitor.scheduleRefresh(immediate: true) } label: {
                         Image(systemName: "arrow.clockwise")
                     }.help("Actualiser")
                 }
-                if !error.isEmpty { Text(error) }
-                if volumes.isEmpty && !busy { Text("Aucun volume détecté") }
-                List(volumes) { volume in
+                if !monitor.error.isEmpty { Text(monitor.error) }
+                if monitor.volumes.isEmpty && !monitor.busy { Text("Aucun volume détecté") }
+                List(monitor.volumes) { volume in
                     Button {
                         inspect(URL(filePath: "/dev/\(volume.id)"), name: volume.name, volume: volume)
                     } label: {
                         Label {
                             VStack(alignment: .leading) {
                                 Text(volume.name).bold()
-                                Text("\(volume.format) · \(volume.mounted ? "Monté" : "Non monté")")
+                                Text("\(volume.format) · \(volume.checking ? "Contrôle macOS" : volume.mounted ? "Monté" : "Non monté")")
                                     .foregroundStyle(.secondary)
                             }
                         } icon: { Image(systemName: "externaldrive") }
@@ -198,31 +257,30 @@ struct Dashboard: View {
                 }
             }.padding().frame(minWidth: 210, idealWidth: 235)
             VStack(alignment: .leading, spacing: 18) {
-                Label("Source en lecture seule", systemImage: "lock").foregroundStyle(.secondary)
-                Text(title).font(.title.bold())
-                if busy { ProgressView().controlSize(.small) }
-                ScrollView { Text(report).textSelection(.enabled).lineSpacing(6).frame(maxWidth: .infinity, alignment: .leading) }
-                if let selected, !selected.mounted, selected.uuid != nil, selected.format.lowercased() == "exfat" {
-                    Button("Réparer le disque et monter en lecture-écriture…") {
-                        busy = true
-                        report = "Contrôle des allocations et réparation du dirty bit…"
-                        Task {
-                            do {
-                                report = try await Task.detached { try selected.repairWindowsStyle() }.value
-                            } catch {
-                                report = error.localizedDescription
-                            }
-                            busy = false
-                            await refresh()
-                        }
+                Label("Surveillance des volumes exFAT externes", systemImage: "externaldrive").foregroundStyle(.secondary)
+                Text(monitor.title).font(.title.bold())
+                if let progress = monitor.progress {
+                    HStack {
+                        Text(monitor.phase)
+                        Spacer()
+                        Text("\(progress) %").monospacedDigit()
+                    }
+                    ProgressView(value: Double(progress), total: 100).progressViewStyle(.linear)
+                } else if monitor.busy { ProgressView().controlSize(.small) }
+                ScrollView { Text(monitor.report).textSelection(.enabled).lineSpacing(6).frame(maxWidth: .infinity, alignment: .leading) }
+                if let selected, let current = monitor.volumes.first(where: { $0.id == selected.id && $0.uuid == selected.uuid }),
+                   !current.mounted, current.uuid != nil, current.format.lowercased() == "exfat", !current.checking {
+                    if current.canRepair {
+                        Button("Analyser et réparer…") { monitor.prompt = current }.buttonStyle(.borderedProminent)
                     }
                     Button("Vérifier et monter en lecture seule…") {
-                        busy = true
-                        report = "Vérification macOS sans réparation…"
+                        monitor.busy = true
+                        monitor.progress = nil
+                        monitor.report = "Vérification macOS sans réparation…"
                         Task {
-                            do { report = try await Task.detached { try selected.checkAndMount() }.value }
-                            catch { report = error.localizedDescription }
-                            await refresh()
+                            do { monitor.report = try await Task.detached { try current.checkAndMount() }.value }
+                            catch { monitor.report = error.localizedDescription }
+                            monitor.busy = false
                         }
                     }
                 }
@@ -234,6 +292,17 @@ struct Dashboard: View {
                 Text("L’accès direct aux partitions dépend des permissions macOS.")
                     .font(.caption).foregroundStyle(.secondary)
             }.padding(28).frame(minWidth: 430, maxWidth: .infinity, alignment: .leading)
-        }.frame(minHeight: 390).disabled(busy).task { await refresh() }
+        }.frame(minHeight: 390).disabled(monitor.busy)
+        .alert(item: $monitor.prompt) { volume in
+            Alert(title: Text("« \(volume.name) » ne s’est pas monté"),
+                  message: Text("ExFix peut vérifier les allocations exFAT de \(volume.id). Si les contrôles réussissent, il sauvegardera le démarrage, corrigera l’indicateur d’éjection et tentera un montage en lecture-écriture. Laisse le disque branché."),
+                  primaryButton: .default(Text("Analyser et réparer")) {
+                      selected = volume
+                      image = nil
+                      monitor.repair(volume)
+                  }, secondaryButton: .cancel(Text("Plus tard")) {
+                      monitor.scheduleRefresh(immediate: true)
+                  })
+        }
     }
 }

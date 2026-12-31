@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
         with:
@@ -13,7 +13,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - run: make build
+      - run: make test-ui
+      - run: make installer
       - name: Restore a synthetic macOS exFAT image
         run: |
           cd "$RUNNER_TEMP"

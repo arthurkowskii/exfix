@@ -301,10 +301,67 @@ fn windows_style_in_place_repair_clears_dirty_and_updates_percent() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("disk.img");
     fs::write(&source, &image).unwrap();
-    exfix::repair_dirty_in_place(&source, image.len() as u64).unwrap();
+    let mut progress = Vec::new();
+    let mut backup = Vec::new();
+    exfix::repair_dirty_with_progress(
+        &source,
+        image.len() as u64,
+        |p| progress.push(p),
+        |boot| {
+            backup.extend_from_slice(boot);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(backup, image[..24 * SECTOR]);
+    assert!(progress.is_sorted());
+    assert!(progress.iter().any(|p| (3..48).contains(p)));
+    assert!(progress.iter().any(|p| (51..98).contains(p)));
+    assert_eq!(progress.last(), Some(&98));
     let mut expected = image.clone();
     expected[106] = 0;
     expected[112] = 10;
     assert_eq!(fs::read(&source).unwrap(), expected);
     assert!(exfix::repair_dirty_in_place(&source, image.len() as u64).is_err());
+    assert_eq!(fs::read(&source).unwrap(), expected);
+}
+
+#[test]
+fn aborts_before_write_if_backup_fails_or_boot_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("disk.img");
+    let mut image = build_image();
+    fs::write(&source, &image).unwrap();
+    let result = exfix::repair_dirty_with_progress(
+        &source,
+        image.len() as u64,
+        |p| assert!(p < 49),
+        |_| Err(std::io::Error::other("backup failed")),
+    );
+    assert!(result.unwrap_err().to_string().contains("backup failed"));
+    assert_eq!(fs::read(&source).unwrap(), image);
+    let result = exfix::repair_dirty_with_progress(
+        &source,
+        image.len() as u64,
+        |p| assert!(p < 49),
+        |_| {
+            image[112] = 17;
+            fs::write(&source, &image)
+        },
+    );
+    assert!(result.unwrap_err().to_string().contains("Source modifiée"));
+    assert_eq!(fs::read(&source).unwrap(), image);
+    image[BITMAP_OFFSET] ^= 16;
+    fs::write(&source, &image).unwrap();
+    let result = exfix::repair_dirty_with_progress(
+        &source,
+        image.len() as u64,
+        |p| assert!(p < 48),
+        |_| panic!("backup attempted before validation"),
+    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("Bitmap incohérent"));
+    assert_eq!(fs::read(&source).unwrap(), image);
 }

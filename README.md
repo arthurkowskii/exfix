@@ -30,7 +30,16 @@ orphan files, and it does not validate file contents. Multiple FATs, more than
 536,870,912 clusters or over 256 MiB of collected metadata stop these checks.
 A successful boot or dirty-bit repair cannot guarantee that every file is intact.
 
-## Try it
+## Install on macOS
+
+Download the `.pkg` and its `.sha256` file from [GitHub Releases](https://github.com/arthurkowskii/exfix/releases/latest).
+Requires Apple Silicon and macOS 14 or later. The installer places ExFix in
+`/Applications` and does not run a disk repair. Quit any running copy before updating.
+The package is unsigned and not notarized. macOS may block it. Verify the download
+with `shasum -a 256 -c ExFix-0.4.0-macOS-arm64.pkg.sha256` in the download folder.
+The checksum checks file integrity, not the publisher's identity.
+
+## Build from source
 
 Apple Silicon, macOS 14+, Swift 6, Rust stable (1.88+), Make.
 The current interface and reports are in French.
@@ -39,17 +48,31 @@ The current interface and reports are in French.
 git clone https://github.com/arthurkowskii/exfix.git
 cd exfix
 make test
+make test-ui
 make run
 ```
+
+`make installer` creates the package and checksum in `.build/` and verifies
+the embedded app and helper. Building requires the macOS 26 SDK or newer.
 
 Choose **Ouvrir une image…** and select an unmounted, raw exFAT partition
 image starting at sector zero. Choose **Réparer sur une copie…**
 and a new filename on a trusted APFS volume with space for the entire image.
 The destination must support hard links. Keep the source unchanged during copying.
-For unmounted external partitions, the **Réparer le disque et monter en lecture-écriture…**
-action asks for administrator authorization, requires an external exFAT partition
-whose UUID is unchanged and which is unmounted, verifies allocations, then clears
-the dirty bit and remounts read-write. If the checks fail, it makes no write.
+
+While running, ExFix monitors external volumes, including when its window is
+closed. **Ouvrir à la connexion** in the menu bar is optional. ExFix prompts
+once per connection if a writable exFAT partition with a UUID remains unmounted.
+This can include volumes already unmounted at launch. An unmounted volume alone
+does not establish that the dirty bit is set. On macOS 26 and later ExFix waits
+for Disk Arbitration's repair-in-progress flag to clear. On older versions,
+make sure macOS has finished checking the disk before proceeding.
+
+**Analyser et réparer** asks for administrator authorization. ExFix checks
+the partition's identity, boot regions and allocations before writing. Progress
+tracks allocated clusters during both passes, not time remaining. A failed
+preflight prevents writing; a failure during the second pass or mount can
+occur after the sector was changed. 100% requires a confirmed read-write mount.
 The separate read-only action runs macOS `fsck_exfat -n` and requests a read-only
 mount only on success. Disk access may require Full Disk Access.
 
@@ -64,9 +87,10 @@ sudo ./target/release/exfix repair-disk <Volume-UUID>
 
 `repair-disk` performs the in-place Windows-style dirty-bit cleanup only on an
 unmounted, writable external exFAT partition. It refuses if any structural repair
-or bitmap mismatch is found. It changes only the primary boot sector, recalculates
-occupancy and tries to mount the volume again; there is no automatic rollback of
-the physical write, so keep backups of important data.
+or bitmap mismatch is found. It saves the first 24 sectors to a private file
+under `/private/var/root/` before writing, changes only the primary boot sector,
+recalculates occupancy and tries to mount the volume again. The sector backup
+does not include user files. There is no automatic rollback.
 
 Inspection reports findings even when the command exits successfully.
 Repair exits nonzero on refusal or failure. A crash may leave an unpublished

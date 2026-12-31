@@ -11,7 +11,7 @@ pub fn check_partition(file: &std::fs::File, size: u64) -> std::io::Result<()> {
 mod repair;
 #[cfg(target_os = "macos")]
 pub mod rescue;
-pub use repair::{repair, repair_dirty_in_place};
+pub use repair::{repair, repair_dirty_in_place, repair_dirty_with_progress};
 
 use std::{
     ffi::{c_char, CStr, CString},

@@ -66,8 +66,76 @@ fn mount_readonly(uuid: &std::ffi::OsStr) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn repair_disk(uuid: &std::ffi::OsStr) -> Result<(), String> {
+mod progress {
+    use std::ffi::{c_char, CString};
+
+    extern "C" {
+        fn notify_register_check(name: *const c_char, token: *mut i32) -> u32;
+        fn notify_post(name: *const c_char) -> u32;
+        fn notify_set_state(token: i32, state: u64) -> u32;
+        fn notify_cancel(token: i32) -> u32;
+    }
+
+    pub struct Job(CString, i32);
+
+    impl Job {
+        pub fn new(id: &str) -> Result<Self, String> {
+            super::validate_uuid(id)?;
+            let name = CString::new(format!("local.exfix.progress.{id}")).unwrap();
+            let mut token = -1;
+            if unsafe { notify_register_check(name.as_ptr(), &mut token) } != 0 {
+                return Err("Suivi de progression indisponible.".into());
+            }
+            Ok(Self(name, token))
+        }
+
+        pub fn send(&self, percent: u8) {
+            unsafe {
+                notify_set_state(self.1, percent.into());
+                notify_post(self.0.as_ptr());
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe {
+                notify_cancel(self.1);
+            }
+        }
+    }
+
+    #[test]
+    fn publishes_progress_for_the_selected_job() {
+        extern "C" {
+            fn notify_get_state(token: i32, state: *mut u64) -> u32;
+        }
+        let id = format!("00000000-0000-0000-0000-{:012x}", std::process::id());
+        let receiver = Job::new(&id).unwrap();
+        let sender = Job::new(&id).unwrap();
+        for expected in [1, 48, 50, 99] {
+            sender.send(expected);
+            let mut value = 0;
+            assert_eq!(unsafe { notify_get_state(receiver.1, &mut value) }, 0);
+            assert_eq!(value, u64::from(expected));
+        }
+        assert!(Job::new("invalid").is_err());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn repair_disk(args: &[std::ffi::OsString]) -> Result<(), String> {
+    use std::io::{self, Write};
     use std::process::Command;
+    let (uuid, expected, job) = match args {
+        [uuid] => (uuid, None, None),
+        [uuid, node, job] => (
+            uuid,
+            Some(node.to_str().ok_or("Partition invalide")?),
+            Some(progress::Job::new(job.to_str().ok_or("Suivi invalide")?)?),
+        ),
+        _ => return Err("Usage: sudo exfix repair-disk UUID".into()),
+    };
     let uuid = uuid.to_str().ok_or("UUID invalide")?;
     validate_uuid(uuid)?;
     let before = disk_info(uuid)?;
@@ -76,6 +144,8 @@ fn repair_disk(uuid: &std::ffi::OsStr) -> Result<(), String> {
         || field(&before, "File System Personality") != "ExFAT"
         || field(&before, "Mounted") != "No"
         || field(&before, "Media Read-Only") != "No"
+        || field(&before, "Whole") != "No"
+        || expected.is_some_and(|id| id != field(&before, "Device Identifier"))
     {
         return Err("Partition externe exFAT démontée et inscriptible requise.".into());
     }
@@ -99,9 +169,56 @@ fn repair_disk(uuid: &std::ffi::OsStr) -> Result<(), String> {
         .parse()
         .map_err(|_| "Taille de la partition illisible.".to_owned())?;
     println!("{} · {uuid} · {raw}", field(&before, "Volume Name"));
-    let report = exfix::repair_dirty_in_place(std::path::Path::new(&raw), size)
-        .map_err(|e| format!("Réparation refusée : {e}"))?;
+    let mut last = 0;
+    let mut progress = |percent| {
+        if percent != last {
+            last = percent;
+            if let Some(job) = &job {
+                job.send(percent);
+            }
+        }
+    };
+    let report = exfix::repair_dirty_with_progress(
+        std::path::Path::new(&raw),
+        size,
+        &mut progress,
+        |boot| {
+            let now = disk_info(uuid).map_err(io::Error::other)?;
+            for key in [
+                "Volume UUID",
+                "Disk / Partition UUID",
+                "Device Node",
+                "Device Location",
+                "File System Personality",
+                "Disk Size",
+                "Mounted",
+                "Media Read-Only",
+            ] {
+                if field(&now, key) != field(&before, key) {
+                    return Err(io::Error::other(
+                        "La partition ou son état a changé. Écriture refusée.",
+                    ));
+                }
+            }
+            let mut backup = tempfile::Builder::new()
+                .prefix("exfix-boot-")
+                .suffix(".bin")
+                .tempfile_in("/private/var/root")?;
+            backup.write_all(boot)?;
+            backup.as_file().sync_all()?;
+            let mut saved = vec![0; boot.len()];
+            std::os::unix::fs::FileExt::read_exact_at(backup.as_file(), &mut saved, 0)?;
+            if saved != boot {
+                return Err(io::Error::other("Sauvegarde du démarrage illisible."));
+            }
+            let (_, path) = backup.keep()?;
+            println!("Sauvegarde du démarrage : {}", path.display());
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("Réparation interrompue : {e}"))?;
     println!("{report}");
+    progress(99);
     let status = Command::new("/usr/sbin/diskutil")
         .args(["mount", uuid])
         .status()
@@ -110,6 +227,10 @@ fn repair_disk(uuid: &std::ffi::OsStr) -> Result<(), String> {
     if !status.success()
         || field(&after, "Mounted") != "Yes"
         || field(&after, "Volume Read-Only") != "No"
+        || field(&after, "Volume UUID") != field(&before, "Volume UUID")
+        || field(&after, "Device Node") != node
+        || field(&after, "File System Personality") != "ExFAT"
+        || field(&after, "Mount Point").is_empty()
     {
         return Err("Volume réparé mais montage en lecture-écriture non confirmé.".into());
     }
@@ -169,11 +290,7 @@ fn main() {
     }
     #[cfg(target_os = "macos")]
     if args.get(1).is_some_and(|s| s == "repair-disk") {
-        if let Err(e) = args
-            .get(2)
-            .ok_or("Usage: sudo exfix repair-disk UUID".to_owned())
-            .and_then(|id| repair_disk(id))
-        {
+        if let Err(e) = repair_disk(&args[2..]) {
             eprintln!("{e}");
             std::process::exit(1)
         }

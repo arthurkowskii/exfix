@@ -28,6 +28,10 @@ struct Map<'a> {
     sector: Vec<u8>,
     cached: u64,
     excess: Vec<(u32, u32, u32, u64, bool)>,
+    visited: u64,
+    allocated: u64,
+    reported: u8,
+    progress: &'a mut dyn FnMut(u8),
 }
 
 impl Map<'_> {
@@ -36,7 +40,11 @@ impl Map<'_> {
         let inside = offset % self.sector.len();
         let pos = self.fat + (offset - inside) as u64;
         if self.cached != pos {
-            self.file.read_exact_at(&mut self.sector, pos)?;
+            self.file
+                .read_exact_at(&mut self.sector, pos)
+                .map_err(|e| {
+                    io::Error::new(e.kind(), format!("lecture FAT cluster {id} à {pos}: {e}"))
+                })?;
             self.cached = pos;
         }
         Ok(u32_at(&self.sector, inside))
@@ -67,6 +75,14 @@ impl Map<'_> {
                 "Boucle FAT ou allocation croisée",
             )?;
             self.owners[bit / 8] |= mask;
+            self.visited += 1;
+            if self.reported < 99
+                && self.allocated > 0
+                && self.visited * 100 >= (self.reported as u64 + 1) * self.allocated
+            {
+                self.reported = (self.visited * 100 / self.allocated).min(99) as u8;
+                (self.progress)(self.reported);
+            }
             if collect {
                 let n = length.map_or(self.cluster, |l| {
                     l.saturating_sub(used * self.cluster).min(self.cluster)
@@ -75,8 +91,12 @@ impl Map<'_> {
                 self.budget -= n;
                 let start = bytes.len();
                 bytes.resize(start + (n as usize).next_multiple_of(self.sector.len()), 0);
+                let offset = self.heap + bit as u64 * self.cluster;
                 self.file
-                    .read_exact_at(&mut bytes[start..], self.heap + bit as u64 * self.cluster)?;
+                    .read_exact_at(&mut bytes[start..], offset)
+                    .map_err(|e| {
+                        io::Error::new(e.kind(), format!("lecture cluster {id} à {offset}: {e}"))
+                    })?;
                 bytes.truncate(start + n as usize);
             }
             used += 1;
@@ -126,6 +146,17 @@ pub(crate) fn analyze(
     size: u64,
     allow_fix: bool,
 ) -> Result<Analysis> {
+    analyze_with_progress(file, b, s, size, allow_fix, &mut |_| {})
+}
+
+pub(crate) fn analyze_with_progress(
+    file: &File,
+    b: &[u8],
+    s: usize,
+    size: u64,
+    allow_fix: bool,
+    progress: &mut dyn FnMut(u8),
+) -> Result<Analysis> {
     let n = 12 * s;
     let (a, z) = b[..2 * n].split_at(n);
     for region in [a, z] {
@@ -162,6 +193,10 @@ pub(crate) fn analyze(
         sector: vec![0; s],
         cached: 0,
         excess: Vec::new(),
+        visited: 0,
+        allocated: 0,
+        reported: 0,
+        progress,
     };
     let mut reserved = vec![0; s];
     file.read_exact_at(&mut reserved, map.fat)?;
@@ -210,7 +245,12 @@ pub(crate) fn analyze(
                         len == map.owners.len() as u64,
                         "Longueur du bitmap invalide",
                     )?;
-                    bitmap = Some(map.chain(u32_at(e, 20), Some(len), false, true, false)?);
+                    let mut bits = map.chain(u32_at(e, 20), Some(len), false, true, false)?;
+                    if count % 8 != 0 {
+                        *bits.last_mut().unwrap() &= (1 << (count % 8)) - 1
+                    }
+                    map.allocated = bits.iter().map(|byte| byte.count_ones() as u64).sum();
+                    bitmap = Some(bits);
                 }
                 0x82 if root && !upcase => {
                     let len = long(e, 24);
@@ -299,12 +339,8 @@ pub(crate) fn analyze(
         }
     }
     require(upcase, "Table Unicode absente")?;
-    let mut bits = bitmap.ok_or_else(|| Error::other("Bitmap absent"))?;
-    if count % 8 != 0 {
-        *bits.last_mut().unwrap() &= (1 << (count % 8)) - 1
-    }
-    let used: u64 = bits.iter().map(|byte| byte.count_ones() as u64).sum();
-    let percent_in_use = (used * 100 / count as u64) as u8;
+    let bits = bitmap.ok_or_else(|| Error::other("Bitmap absent"))?;
+    let percent_in_use = (map.allocated * 100 / count as u64) as u8;
     if !map.excess.is_empty() {
         let mut extra = 0;
         let mut missing = 0;
