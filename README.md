@@ -54,6 +54,11 @@ error 200 alone do not identify a damaged boot region. Avoid repeated repairs
 on the only copy. If the device disconnects or reports I/O errors, stop
 and consider professional recovery. See [GNU ddrescue's safety guidance](https://www.gnu.org/software/ddrescue/manual/ddrescue_manual.html#Safety).
 
+## Reference
+
+[Reverse engineering of the Windows exFAT repair engine](reverse/README.md) (in French):
+decompiled `chkdsk`/`uexfat.dll` logic and the [2026-12-31 repair session record](reverse/logs/2026-12-31-error-checking.md).
+
 ## Contribute
 
 [Development and testing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) ·
