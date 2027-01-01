@@ -6,7 +6,7 @@
   clearing the dirty bit on a copy.
 - **0.4 experimental:** volume monitoring, alert on unmounted writable exFAT
   volumes, read-only mounting, and verified copies. Signed-ad-hoc installer.
-- **0.5 experimental, unreleased:** stricter privilege and Terminal workflow,
+- **0.5 experimental:** stricter privilege and Terminal workflow,
   Disk Arbitration claim verification, allocation recheck before physical
   writes, bounded FAT cache, bounded exFAT reader, explicit Windows-style
   bitmap-only orphan recovery on copies, and synthetic rollback/refusal tests.

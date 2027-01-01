@@ -67,8 +67,8 @@ Requires Apple Silicon and macOS 14 or later. The installer places ExFix in
 `/Applications` and does not run a disk repair. Quit any running copy before updating.
 The package is unsigned and not notarized. macOS may block it. Verify the download
 with `shasum -a 256 -c ExFix-<version>-macOS-arm64.pkg.sha256` in the download folder.
-The checksum checks file integrity, not the publisher's identity. Source on
-`main` is version 0.5.0; the latest published release may be an earlier build.
+The checksum checks file integrity, not the publisher's identity. The 0.5.0
+build is experimental; see the release notes for current limits.
 
 ## Build from source
 
