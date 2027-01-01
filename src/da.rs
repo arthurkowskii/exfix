@@ -241,10 +241,11 @@ fn repair_running_verdict(
             "Contrôle macOS en cours. Attendre sa fin avant de réessayer.".into(),
         ),
         (true, Some(false)) => Ok(None),
-        (true, None) => Err(
-            "Contrôle macOS indisponible : clé Disk Arbitration RepairRunning absente alors que le symbole est disponible."
-                .into(),
-        ),
+        // On macOS 27, Disk Arbitration includes this key as true while a
+        // check is active and omits it entirely afterwards. Absence is the
+        // normal non-repair state; malformed present values are still refused
+        // by cf_boolean before reaching this verdict.
+        (true, None) => Ok(None),
         (false, _) => match os_major {
             Some(major) if major < 26 => Ok(Some(
                 "limite : contrôle RepairRunning Disk Arbitration indisponible ; seules les vérifications diskutil, les contrôles Disk Arbitration et le claim exclusif sont appliqués.",
@@ -600,26 +601,17 @@ mod tests {
         assert!(repair_running_verdict(Some(26), false, None)
             .unwrap_err()
             .contains("indisponible"));
-        assert!(repair_running_verdict(Some(26), true, None)
-            .unwrap_err()
-            .contains("indisponible"));
+        // Observed on macOS 27: the key is omitted when no repair runs.
+        assert_eq!(repair_running_verdict(Some(26), true, None), Ok(None));
+        assert_eq!(repair_running_verdict(Some(15), true, None), Ok(None));
         let fallback = repair_running_verdict(Some(15), false, None)
             .unwrap()
             .unwrap();
         assert!(fallback.contains("limite"));
         assert!(fallback.contains("claim exclusif"));
-        let missing_key = repair_running_verdict(Some(15), true, None).unwrap_err();
-        assert!(missing_key.contains("RepairRunning"));
-        assert!(missing_key.contains("absente"));
-        assert!(repair_running_verdict(Some(26), true, None)
-            .unwrap_err()
-            .contains("absente"));
         assert!(repair_running_verdict(None, false, None)
             .unwrap_err()
             .contains("indéterminée"));
-        assert!(repair_running_verdict(None, true, None)
-            .unwrap_err()
-            .contains("absente"));
         assert!(repair_running_verdict(Some(27), false, None)
             .unwrap_err()
             .contains("macOS 27"));

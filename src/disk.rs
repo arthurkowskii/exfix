@@ -129,7 +129,9 @@ pub fn parse_disk_info(data: &[u8]) -> Result<DiskInfo, String> {
         whole_disk,
         mount_point: dict_string(root, "MountPoint")?,
         volume_mounted: dict_bool(root, "Mounted")?,
-        total_size: dict_integer(root, "TotalSize")?,
+        total_size: dict_integer(root, "IOKitSize")?
+            .or(dict_integer(root, "Size")?)
+            .or(dict_integer(root, "TotalSize")?),
         device_block_size: dict_integer(root, "DeviceBlockSize")?,
         writable_media,
         writable_volume,
@@ -626,6 +628,22 @@ mod tests {
 <key>Nested</key><array><dict><key>Value</key><integer>1</integer></dict></array>
 </dict></plist>"#
         )
+    }
+
+    #[test]
+    fn prefers_stable_partition_size_over_mounted_volume_size() {
+        let xml = plist_fixture()
+            .replace(
+                "<key>TotalSize</key><integer>98304</integer>",
+                "<key>TotalSize</key><integer>65536</integer>",
+            )
+            .replacen(
+                "</dict></plist>",
+                "<key>IOKitSize</key><integer>98304</integer></dict></plist>",
+                1,
+            );
+        let info = parse_disk_info(xml.as_bytes()).unwrap();
+        assert_eq!(info.total_size, Some(IMAGE_LEN as u64));
     }
 
     #[test]
