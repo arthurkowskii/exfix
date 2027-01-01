@@ -1,10 +1,61 @@
 use crate::validate;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Seek, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
+
+pub(crate) fn source_unchanged(
+    snapshot: &Metadata,
+    current: &Metadata,
+    size: u64,
+    regular: bool,
+) -> io::Result<bool> {
+    if (snapshot.dev(), snapshot.ino(), snapshot.rdev())
+        != (current.dev(), current.ino(), current.rdev())
+    {
+        return Ok(false);
+    }
+    if !regular {
+        return Ok(true);
+    }
+    Ok(current.is_file()
+        && current.len() == size
+        && current.len() == snapshot.len()
+        && current.modified()? == snapshot.modified()?
+        && current.ctime() == snapshot.ctime()
+        && current.ctime_nsec() == snapshot.ctime_nsec())
+}
+
+pub(crate) fn source_changed() -> io::Error {
+    io::Error::other(
+        "Source modifiée pendant l’analyse. Écriture refusée (source remplacée ou contenu modifié).",
+    )
+}
+
+fn confirm_reanalysis(
+    expected: &crate::allocation::Analysis,
+    fresh: io::Result<crate::allocation::Analysis>,
+) -> io::Result<()> {
+    let fresh = fresh.map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "Source modifiée pendant l’analyse. Écriture refusée (réanalyse impossible : {e})."
+            ),
+        )
+    })?;
+    if fresh.changes != expected.changes || fresh.percent_in_use != expected.percent_in_use {
+        return Err(io::Error::other(format!(
+            "Source modifiée pendant l’analyse. Écriture refusée (réanalyse différente : {} changement(s), {} % au lieu de {} %).",
+            fresh.changes.len(),
+            fresh.percent_in_use,
+            expected.percent_in_use
+        )));
+    }
+    Ok(())
+}
 
 fn plan(bytes: &[u8], length: u64) -> Result<(usize, usize), &'static str> {
     let mut candidate = None;
@@ -190,14 +241,32 @@ pub fn repair_dirty_in_place(path: &Path, size: u64) -> io::Result<String> {
 pub fn repair_dirty_with_progress(
     path: &Path,
     size: u64,
+    progress: impl FnMut(u8),
+    before_write: impl FnOnce(&[u8]) -> io::Result<()>,
+) -> io::Result<String> {
+    repair_dirty_impl(path, size, progress, before_write, false)
+}
+
+fn repair_dirty_impl(
+    path: &Path,
+    size: u64,
     mut progress: impl FnMut(u8),
     before_write: impl FnOnce(&[u8]) -> io::Result<()>,
+    force_non_regular: bool,
 ) -> io::Result<String> {
     use crate::allocation::analyze_with_progress;
     use std::os::unix::fs::FileExt;
-    progress(1);
+    let mut last = 0u8;
+    let mut emit = |percent: u8| {
+        if percent > last {
+            last = percent;
+            progress(percent);
+        }
+    };
+    emit(1);
     let file = File::open(path)?;
     let meta = file.metadata()?;
+    let regular = meta.is_file() && !force_non_regular;
     if meta.is_file() && meta.len() != size {
         return Err(io::Error::other(
             "Taille d'image différente de la taille annoncée.",
@@ -219,52 +288,104 @@ pub fn repair_dirty_with_progress(
     let backup = &header[12 * s..24 * s];
     validate(primary, s).map_err(io::Error::other)?;
     validate(backup, s).map_err(io::Error::other)?;
-    progress(2);
+    emit(2);
     let analysis = analyze_with_progress(&file, &header, s, size, false, &mut |p| {
-        progress(2 + (u16::from(p) * 46 / 100) as u8)
+        emit(2 + (u16::from(p) * 46 / 100) as u8)
     })?;
     if !analysis.changes.is_empty() {
         return Err(io::Error::other(
             "Des réparations structurelles sont requises : utiliser une copie.",
         ));
     }
-    progress(48);
+    let mut check = vec![0u8; 24 * s];
+    let same_source = |current: &Metadata| -> io::Result<()> {
+        if source_unchanged(&meta, current, size, regular)? {
+            Ok(())
+        } else {
+            Err(source_changed())
+        }
+    };
+    let same_path = || -> io::Result<()> {
+        let current = fs::metadata(path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "Source modifiée pendant l’analyse. Écriture refusée (source remplacée ou contenu modifié : {e})."
+                ),
+            )
+        })?;
+        same_source(&current)
+    };
+    let same_boot = |file: &File, check: &mut [u8]| -> io::Result<()> {
+        file.read_exact_at(check, 0)
+            .map_err(|e| io::Error::new(e.kind(), format!("lecture boot avant écriture: {e}")))?;
+        if check != &header[..24 * s] {
+            return Err(source_changed());
+        }
+        Ok(())
+    };
+    same_source(&file.metadata()?)?;
+    same_path()?;
+    same_boot(&file, &mut check)?;
+    emit(48);
     before_write(&header[..24 * s])?;
     let writer = OpenOptions::new().read(true).write(true).open(path)?;
-    let current = writer.metadata()?;
-    let mut check = vec![0u8; 24 * s];
-    writer.read_exact_at(&mut check, 0)?;
-    if (meta.dev(), meta.ino(), meta.rdev()) != (current.dev(), current.ino(), current.rdev())
-        || (current.is_file() && current.len() != size)
-        || check != header[..24 * s]
-    {
-        return Err(io::Error::other("Source modifiée pendant l’analyse."));
-    }
+    same_source(&writer.metadata()?)?;
+    same_source(&file.metadata()?)?;
+    same_path()?;
+    same_boot(&file, &mut check)?;
     let mut sector = header[..s].to_vec();
     sector[106] &= !2;
     sector[112] = analysis.percent_in_use;
-    progress(49);
-    writer
-        .write_all_at(&sector, 0)
-        .map_err(|e| io::Error::new(e.kind(), format!("écriture boot à 0: {e}")))?;
-    if meta.is_file() {
-        writer.sync_all()?;
+    emit(49);
+    same_source(&writer.metadata()?)?;
+    same_source(&file.metadata()?)?;
+    same_path()?;
+    same_boot(&file, &mut check)?;
+    if !regular {
+        let fresh = crate::allocation::analyze(&file, &header, s, size, false);
+        confirm_reanalysis(&analysis, fresh)?;
+        same_source(&writer.metadata()?)?;
+        same_source(&file.metadata()?)?;
+        same_path()?;
+        same_boot(&file, &mut check)?;
     }
-    writer
-        .read_exact_at(&mut check, 0)
-        .map_err(|e| io::Error::new(e.kind(), format!("relecture boot à 0: {e}")))?;
+    writer.write_all_at(&sector, 0).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("écriture boot à 0 (état du secteur incertain) : {e}"),
+        )
+    })?;
+    if meta.is_file() {
+        writer.sync_all().map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("Secteur écrit, synchronisation impossible : {e}"),
+            )
+        })?;
+    }
+    file.read_exact_at(&mut check, 0)
+        .map_err(|e| io::Error::new(e.kind(), format!("Secteur écrit, relecture boot à 0: {e}")))?;
     header[..s].copy_from_slice(&sector);
     if check != header[..24 * s] {
         return Err(io::Error::other(
-            "Échec de la relecture du secteur de démarrage.",
+            "Secteur écrit. Échec de la relecture du secteur de démarrage.",
         ));
     }
-    progress(50);
-    analyze_with_progress(&writer, &header, s, size, false, &mut |p| {
-        progress(50 + (u16::from(p) * 48 / 100) as u8)
+    emit(50);
+    let final_analysis = analyze_with_progress(&file, &header, s, size, false, &mut |p| {
+        emit(50 + (u16::from(p) * 48 / 100) as u8)
     })
     .map_err(|e| io::Error::other(format!("Secteur écrit, contrôle final interrompu : {e}")))?;
-    progress(98);
+    if !final_analysis.changes.is_empty()
+        || final_analysis.percent_in_use != analysis.percent_in_use
+    {
+        return Err(io::Error::other(format!(
+            "Secteur écrit, occupation incohérente au contrôle final : {} % au lieu de {} %.",
+            final_analysis.percent_in_use, analysis.percent_in_use
+        )));
+    }
+    emit(98);
     Ok(format!(
         "Volume marqué propre et occupation recalculée ({} %).",
         analysis.percent_in_use
@@ -423,5 +544,181 @@ mod tests {
         }
         fs::remove_file(src).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    const SECTOR: usize = 512;
+    const SECTORS: usize = 64;
+    const FAT: usize = 24 * SECTOR;
+    const ROOT: usize = 25 * SECTOR;
+    const BITMAP: usize = ROOT + SECTOR;
+    const FILE_SET: usize = ROOT + 64;
+
+    fn dirty_fixture() -> Vec<u8> {
+        let mut image = vec![0u8; SECTORS * SECTOR];
+        {
+            let boot = &mut image[..12 * SECTOR];
+            boot[3..11].copy_from_slice(b"EXFAT   ");
+            boot[72..80].copy_from_slice(&(SECTORS as u64).to_le_bytes());
+            boot[80..84].copy_from_slice(&24u32.to_le_bytes());
+            boot[84..88].copy_from_slice(&1u32.to_le_bytes());
+            boot[88..92].copy_from_slice(&25u32.to_le_bytes());
+            boot[92..96].copy_from_slice(&39u32.to_le_bytes());
+            boot[96..100].copy_from_slice(&2u32.to_le_bytes());
+            boot[104..106].copy_from_slice(&[0, 1]);
+            boot[106] = 2;
+            boot[108..111].copy_from_slice(&[9, 0, 1]);
+            boot[112] = 25;
+            boot[510..512].copy_from_slice(&[0x55, 0xaa]);
+            let sum = crate::checksum(&boot[..11 * SECTOR]).to_le_bytes();
+            for chunk in boot[11 * SECTOR..].as_chunks_mut::<4>().0 {
+                chunk.copy_from_slice(&sum);
+            }
+        }
+        image.copy_within(..12 * SECTOR, 12 * SECTOR);
+        {
+            let fat = &mut image[FAT..FAT + SECTOR];
+            fat[0..4].copy_from_slice(&0xffff_fff8u32.to_le_bytes());
+            fat[4..24].fill(0xff);
+        }
+        image[BITMAP] = 0x0f;
+        image[ROOT + 3 * SECTOR..ROOT + 3 * SECTOR + 4].copy_from_slice(b"TEST");
+        image[ROOT] = 0x81;
+        image[ROOT + 20..ROOT + 24].copy_from_slice(&3u32.to_le_bytes());
+        image[ROOT + 24..ROOT + 32].copy_from_slice(&5u64.to_le_bytes());
+        image[ROOT + 32] = 0x82;
+        image[ROOT + 52..ROOT + 56].copy_from_slice(&4u32.to_le_bytes());
+        image[ROOT + 56..ROOT + 64].copy_from_slice(&2u64.to_le_bytes());
+        {
+            let set = &mut image[FILE_SET..FILE_SET + 128];
+            set[0] = 0x85;
+            set[1] = 3;
+            set[4] = 0x20;
+            set[32] = 0xc0;
+            set[33] = 0x03;
+            set[35] = 16;
+            set[40..48].copy_from_slice(&4u64.to_le_bytes());
+            set[52..56].copy_from_slice(&5u32.to_le_bytes());
+            set[56..64].copy_from_slice(&4u64.to_le_bytes());
+            set[64] = 0xc1;
+            set[96] = 0xc1;
+            for (i, ch) in b"ABCDEFGHIJKLMNOP".iter().enumerate() {
+                let entry = if i < 15 { 64 } else { 96 };
+                let pos = entry + 2 + (i % 15) * 2;
+                set[pos] = *ch;
+                set[pos + 1] = 0;
+            }
+            let sum = set
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !matches!(i, 2 | 3))
+                .fold(0u16, |acc, (_, byte)| {
+                    acc.rotate_right(1).wrapping_add(*byte as u16)
+                });
+            set[2..4].copy_from_slice(&sum.to_le_bytes());
+        }
+        image
+    }
+
+    #[test]
+    fn reanalysis_is_fail_closed() {
+        let expected = crate::allocation::Analysis {
+            changes: Vec::new(),
+            percent_in_use: 10,
+        };
+        let same = crate::allocation::Analysis {
+            changes: Vec::new(),
+            percent_in_use: 10,
+        };
+        assert!(confirm_reanalysis(&expected, Ok(same)).is_ok());
+        let different = crate::allocation::Analysis {
+            changes: Vec::new(),
+            percent_in_use: 11,
+        };
+        let error = confirm_reanalysis(&expected, Ok(different))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Source modifiée") && error.contains("réanalyse différente"),
+            "{error}"
+        );
+        let changed = crate::allocation::Analysis {
+            changes: vec![(0, 1)],
+            percent_in_use: 10,
+        };
+        assert!(confirm_reanalysis(&expected, Ok(changed)).is_err());
+        let error = confirm_reanalysis(
+            &expected,
+            Err(io::Error::new(io::ErrorKind::InvalidData, "ambigu")),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("Source modifiée")
+                && error.contains("réanalyse impossible")
+                && error.contains("ambigu"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn simulated_non_regular_support_rechecks_allocations_before_write() {
+        let fixture = dirty_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("disk.img");
+        let mut progress = Vec::new();
+        fs::write(&source, &fixture).unwrap();
+        repair_dirty_impl(
+            &source,
+            fixture.len() as u64,
+            |p| progress.push(p),
+            |boot| {
+                assert_eq!(boot[106], 2);
+                Ok(())
+            },
+            true,
+        )
+        .unwrap();
+        assert!(progress.is_sorted());
+        assert_eq!(progress.last(), Some(&98));
+        let mut expected = fixture.clone();
+        expected[106] = 0;
+        expected[112] = 10;
+        assert_eq!(fs::read(&source).unwrap(), expected);
+
+        for during_progress in [false, true] {
+            use std::os::unix::fs::FileExt;
+            fs::write(&source, &fixture).unwrap();
+            let mut progress = Vec::new();
+            let armed = std::cell::Cell::new(true);
+            let result = repair_dirty_impl(
+                &source,
+                fixture.len() as u64,
+                |p| {
+                    progress.push(p);
+                    if during_progress && p == 49 && armed.get() {
+                        armed.set(false);
+                        let file = OpenOptions::new().write(true).open(&source).unwrap();
+                        file.write_all_at(&[0x8f], BITMAP as u64).unwrap();
+                    }
+                },
+                |_| {
+                    if !during_progress && armed.get() {
+                        armed.set(false);
+                        let file = OpenOptions::new().write(true).open(&source)?;
+                        file.write_all_at(&[0x8f], BITMAP as u64)?;
+                    }
+                    Ok(())
+                },
+                true,
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("Source modifiée"), "{error}");
+            assert!(error.contains("réanalyse"), "{error}");
+            assert!(progress.is_sorted(), "{progress:?}");
+            assert!(progress.iter().all(|&p| p < 50), "{progress:?}");
+            let mut expected = fixture.clone();
+            expected[BITMAP] = 0x8f;
+            assert_eq!(fs::read(&source).unwrap(), expected);
+        }
     }
 }

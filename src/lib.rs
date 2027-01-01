@@ -1,4 +1,6 @@
 mod allocation;
+#[cfg(any(target_os = "macos", test))]
+mod reader;
 pub fn check_partition(file: &std::fs::File, size: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     let mut header = vec![0; 24 * 4096];
@@ -8,9 +10,11 @@ pub fn check_partition(file: &std::fs::File, size: u64) -> std::io::Result<()> {
     }
     allocation::check_size(file, &header, 1 << header[108], size)
 }
+mod orphans;
 mod repair;
 #[cfg(target_os = "macos")]
 pub mod rescue;
+pub use orphans::recover_orphans;
 pub use repair::{repair, repair_dirty_in_place, repair_dirty_with_progress};
 
 use std::{

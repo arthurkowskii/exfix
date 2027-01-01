@@ -1,5 +1,12 @@
 #[cfg(target_os = "macos")]
-fn validate_uuid(uuid: &str) -> Result<(), String> {
+mod da;
+#[cfg(target_os = "macos")]
+mod disk;
+#[cfg(target_os = "macos")]
+mod plist;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn validate_uuid(uuid: &str) -> Result<(), String> {
     if uuid.len() != 36
         || !uuid.bytes().enumerate().all(|(i, c)| {
             if matches!(i, 8 | 13 | 18 | 23) {
@@ -15,58 +22,7 @@ fn validate_uuid(uuid: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn disk_info(uuid: &str) -> Result<String, String> {
-    use std::process::Command;
-    let out = Command::new("/usr/sbin/diskutil")
-        .args(["info", uuid])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err("Partition introuvable".into());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-#[cfg(target_os = "macos")]
-fn field(data: &str, key: &str) -> String {
-    data.lines()
-        .filter_map(|line| line.trim().split_once(':'))
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| v.trim().to_owned())
-        .unwrap_or_default()
-}
-
-#[cfg(target_os = "macos")]
-fn mount_readonly(uuid: &std::ffi::OsStr) -> Result<(), String> {
-    use std::process::Command;
-    let uuid = uuid.to_str().ok_or("UUID invalide")?;
-    validate_uuid(uuid)?;
-    let before = disk_info(uuid)?;
-    if !field(&before, "Volume UUID").eq_ignore_ascii_case(uuid)
-        || field(&before, "Device Location") != "External"
-        || field(&before, "File System Personality") != "ExFAT"
-        || field(&before, "Mounted") != "No"
-    {
-        return Err("Partition externe exFAT démontée requise.".into());
-    }
-    println!("{} · {uuid}", field(&before, "Volume Name"));
-    let status = Command::new("/usr/sbin/diskutil")
-        .args(["mount", "readOnly", uuid])
-        .status()
-        .map_err(|e| e.to_string())?;
-    let after = disk_info(uuid)?;
-    if !status.success()
-        || field(&after, "Mounted") != "Yes"
-        || !field(&after, "Volume Read-Only").starts_with("Yes")
-    {
-        return Err("Montage en lecture seule non confirmé".into());
-    }
-    println!("Lecture seule : {}", field(&after, "Mount Point"));
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-mod progress {
+pub(crate) mod progress {
     use std::ffi::{c_char, CString};
 
     extern "C" {
@@ -123,124 +79,6 @@ mod progress {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn repair_disk(args: &[std::ffi::OsString]) -> Result<(), String> {
-    use std::io::{self, Write};
-    use std::process::Command;
-    let (uuid, expected, job) = match args {
-        [uuid] => (uuid, None, None),
-        [uuid, node, job] => (
-            uuid,
-            Some(node.to_str().ok_or("Partition invalide")?),
-            Some(progress::Job::new(job.to_str().ok_or("Suivi invalide")?)?),
-        ),
-        _ => return Err("Usage: sudo exfix repair-disk UUID".into()),
-    };
-    let uuid = uuid.to_str().ok_or("UUID invalide")?;
-    validate_uuid(uuid)?;
-    let before = disk_info(uuid)?;
-    if !field(&before, "Volume UUID").eq_ignore_ascii_case(uuid)
-        || field(&before, "Device Location") != "External"
-        || field(&before, "File System Personality") != "ExFAT"
-        || field(&before, "Mounted") != "No"
-        || field(&before, "Media Read-Only") != "No"
-        || field(&before, "Whole") != "No"
-        || expected.is_some_and(|id| id != field(&before, "Device Identifier"))
-    {
-        return Err("Partition externe exFAT démontée et inscriptible requise.".into());
-    }
-    let node = field(&before, "Device Node");
-    let Some(suffix) = node.strip_prefix("/dev/disk") else {
-        return Err("Nœud de périphérique inconnu.".into());
-    };
-    if suffix.is_empty() || !suffix.bytes().all(|c| c.is_ascii_alphanumeric()) {
-        return Err("Nœud de périphérique invalide.".into());
-    }
-    let raw = format!("/dev/rdisk{suffix}");
-    let size_out = Command::new("/bin/sh")
-        .args([
-            "-c",
-            &format!("/usr/sbin/diskutil info -plist {uuid} | /usr/bin/plutil -extract TotalSize raw -o - -"),
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
-    let size: u64 = String::from_utf8_lossy(&size_out.stdout)
-        .trim()
-        .parse()
-        .map_err(|_| "Taille de la partition illisible.".to_owned())?;
-    println!("{} · {uuid} · {raw}", field(&before, "Volume Name"));
-    let mut last = 0;
-    let mut progress = |percent| {
-        if percent != last {
-            last = percent;
-            if let Some(job) = &job {
-                job.send(percent);
-            }
-        }
-    };
-    let report = exfix::repair_dirty_with_progress(
-        std::path::Path::new(&raw),
-        size,
-        &mut progress,
-        |boot| {
-            let now = disk_info(uuid).map_err(io::Error::other)?;
-            for key in [
-                "Volume UUID",
-                "Disk / Partition UUID",
-                "Device Node",
-                "Device Location",
-                "File System Personality",
-                "Disk Size",
-                "Mounted",
-                "Media Read-Only",
-            ] {
-                if field(&now, key) != field(&before, key) {
-                    return Err(io::Error::other(
-                        "La partition ou son état a changé. Écriture refusée.",
-                    ));
-                }
-            }
-            let mut backup = tempfile::Builder::new()
-                .prefix("exfix-boot-")
-                .suffix(".bin")
-                .tempfile_in("/private/var/root")?;
-            backup.write_all(boot)?;
-            backup.as_file().sync_all()?;
-            let mut saved = vec![0; boot.len()];
-            std::os::unix::fs::FileExt::read_exact_at(backup.as_file(), &mut saved, 0)?;
-            if saved != boot {
-                return Err(io::Error::other("Sauvegarde du démarrage illisible."));
-            }
-            let (_, path) = backup.keep()?;
-            println!("Sauvegarde du démarrage : {}", path.display());
-            Ok(())
-        },
-    )
-    .map_err(|e| format!("Réparation interrompue : {e}"))?;
-    println!("{report}");
-    progress(99);
-    let status = Command::new("/usr/sbin/diskutil")
-        .args(["mount", uuid])
-        .status()
-        .map_err(|e| e.to_string())?;
-    let after = disk_info(uuid)?;
-    if !status.success()
-        || field(&after, "Mounted") != "Yes"
-        || field(&after, "Volume Read-Only") != "No"
-        || field(&after, "Volume UUID") != field(&before, "Volume UUID")
-        || field(&after, "Device Node") != node
-        || field(&after, "File System Personality") != "ExFAT"
-        || field(&after, "Mount Point").is_empty()
-    {
-        return Err("Volume réparé mais montage en lecture-écriture non confirmé.".into());
-    }
-    println!(
-        "Monté en lecture-écriture : {}",
-        field(&after, "Mount Point")
-    );
-    Ok(())
-}
-
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     if args.get(1).is_some_and(|s| s == "check-ro") {
@@ -278,11 +116,15 @@ fn main() {
     }
     #[cfg(target_os = "macos")]
     if args.get(1).is_some_and(|s| s == "mount-ro") {
-        if let Err(e) = args
-            .get(2)
-            .ok_or("Usage: exfix mount-ro UUID".to_owned())
-            .and_then(|id| mount_readonly(id))
-        {
+        if let Err(e) = disk::run_mount_ro(&disk::MacBackend, &args[2..]) {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if args.get(1).is_some_and(|s| s == "check-disk") {
+        if let Err(e) = disk::run_check_disk(&disk::MacBackend, &args[2..]) {
             eprintln!("{e}");
             std::process::exit(1)
         }
@@ -290,7 +132,7 @@ fn main() {
     }
     #[cfg(target_os = "macos")]
     if args.get(1).is_some_and(|s| s == "repair-disk") {
-        if let Err(e) = repair_disk(&args[2..]) {
+        if let Err(e) = disk::run_repair_disk(&disk::MacBackend, &args[2..]) {
             eprintln!("{e}");
             std::process::exit(1)
         }
@@ -302,6 +144,20 @@ fn main() {
             std::process::exit(2)
         }
         match exfix::repair(args[2].as_ref(), args[3].as_ref()) {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if args.get(1).is_some_and(|s| s == "recover-orphans") {
+        if args.len() != 4 {
+            eprintln!("Usage: exfix recover-orphans INPUT.img OUTPUT.img");
+            std::process::exit(2)
+        }
+        match exfix::recover_orphans(args[2].as_ref(), args[3].as_ref()) {
             Ok(report) => println!("{report}"),
             Err(error) => {
                 eprintln!("{error}");

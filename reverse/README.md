@@ -30,6 +30,7 @@ et toutes celles de `ifsutil.dll`.
 - `tools/` : scripts utilisés (décompilation, extraction des messages `ulib.dll`, parsing PE/vtables, split)
 - `logs/` : trace de la session de réparation du 2026-12-31 (capture + relevé)
 - `windows-scan-dirty-flag.md` : ce que Windows modifie réellement quand le scan dit « No errors were found » (nettoyage de `VolumeDirty`, `PercentInUse`, écriture du LBA 0) — analyse du bloc de finalisation `0x180013215`
+- `windows-orphan-recovery.md` : ce que Windows fait des clusters alloués dans la bitmap mais non référencés (`FOUND.nnn` / `FILE%04d.CHK`, formule de taille, entrées et limites)
 
 Pour rejouer la décompilation :
 
@@ -128,6 +129,7 @@ param_7 = pointeur code de sortie `*out` : 0 OK, 1 corrigé, 3 erreur) :
 8. Si `FIX_LEVEL == 1` → **`FUN_18000f51c`** : **récupération des clusters orphelins** :
    crée/ouvre `FOUND.000` (`FOUND.%03d`) et y écrit des fichiers `FILE0001.CHK`
    (`FILE%04d.CHK`) à partir des clusters alloués dans la bitmap mais non référencés.
+   Détail de la reconstruction dans [windows-orphan-recovery.md](windows-orphan-recovery.md).
 9. Si `flags & 0x2` → **`FUN_18000eef4`** : « Windows is verifying free space... » (0x435/0x436) :
    passe `IO_DP_DRIVE::Verify` sur les clusters libres, enregistre les secteurs défectueux
    (`*SA+0x25c`) ; message `0x7922` si bad sectors trouvés.
